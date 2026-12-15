@@ -43,7 +43,7 @@ Public payment polling currently reads the recorded settlement events. The core 
 
 The current storage host has no multi-operation transactions or compare-and-set. Invoice creation and receipt writes are not one transaction. A timeout after invoice creation can leave an unreturned invoice; it does not reverse payment. Receipts remain authoritative, and totals are computed from them rather than mutable counters. Aggregate scans are bounded at 20,000 records per source; CSV exports are bounded at 10,000 rows and 1 MiB.
 
-The UI follows the original Quasar layouts, table columns and top dialogs, including the public payment pages. Render functions use the existing LNbits Vue/Quasar assets inside the sandbox without compiling Jinja or Vue templates. Colors, gradients and light/dark mode follow the active LNbits theme through the read-only theme bridge, including live changes. CSV and printing require a parent confirmation. Unlike the Python originals, public pages receive no wallet API keys. Prices and ownership are enforced by the server.
+The UI follows the original Quasar layouts, table columns and top dialogs, including the public payment pages. Render functions use the existing LNbits Vue/Quasar assets inside the sandbox without compiling Jinja or Vue templates. Colors, gradients and light/dark mode follow the active LNbits theme through the read-only theme bridge, including live changes. CSV and printing require parent confirmation. The public invoice page generates its own printable HTML and requires the [LNbits HTML print bridge](https://github.com/lnbits/lnbits/pull/4451). Unlike the Python originals, public pages receive no wallet API keys. Prices and ownership are enforced by the server.
 
 ## Invoice amounts
 
