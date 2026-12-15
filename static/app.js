@@ -820,28 +820,44 @@
     )
   }
   function printInvoice(s) {
-    return client.request('ui.print_document', {
-      title: `Invoice ${s.id}`,
-      lines: [
-        `Created: ${date(s.time)}`,
-        s.company_name,
-        `${s.first_name} ${s.last_name}`,
-        s.email,
-        s.phone,
-        s.address,
-        `Status: ${s.status}`,
-        `Total: ${money(s.total, s.currency)}`,
-        `Paid: ${money(s.payments, s.currency)}`,
-        `Due: ${money(s.remaining, s.currency)}`
-      ],
-      columns: ['Item', 'Quantity', 'Unit price', 'Total'],
-      rows: s.items.map(i => [
-        i.description,
-        String(i.quantity),
-        amount(i.amount, s.currency),
-        amount(i.amount * i.quantity, s.currency)
-      ])
-    })
+    // All dynamic fields appear in text nodes only.
+    const text = value =>
+      String(value ?? '')
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+    const lines = [
+      `Created: ${date(s.time)}`,
+      s.company_name,
+      `${s.first_name} ${s.last_name}`,
+      s.email,
+      s.phone,
+      s.address,
+      `Status: ${s.status}`,
+      `Total: ${money(s.total, s.currency)}`,
+      `Paid: ${money(s.payments, s.currency)}`,
+      `Due: ${money(s.remaining, s.currency)}`
+    ]
+    const rows = s.items.map(
+      item => `<tr style="break-inside:avoid">
+      <td>${text(item.description)}</td>
+      <td>${text(item.quantity)}</td>
+      <td>${text(amount(item.amount, s.currency))}</td>
+      <td>${text(amount(item.amount * item.quantity, s.currency))}</td>
+    </tr>`
+    )
+    const html = `<div style="font-family:sans-serif;overflow-wrap:anywhere">
+      <h1>Invoice ${text(s.id)}</h1>
+      ${lines
+        .filter(Boolean)
+        .map(line => `<p style="white-space:pre-wrap">${text(line)}</p>`)
+        .join('')}
+      <table style="width:100%;text-align:left">
+        <thead><tr><th>Item</th><th>Quantity</th><th>Unit price</th><th>Total</th></tr></thead>
+        <tbody>${rows.join('')}</tbody>
+      </table>
+    </div>`
+    return client.request('ui.print_document', {html})
   }
   function invoicePublic(s) {
     return h('div', {id: 'invoicePage', class: 'q-gutter-y-md'}, [
