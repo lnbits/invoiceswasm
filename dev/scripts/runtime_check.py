@@ -84,7 +84,7 @@ async def main():
             assert decode(invoice.payment_request).description_hash == sha256(lnurl["metadata"].encode()).hexdigest()
         event={"extension":extension.id,"status":"success","pending":False,"paymentHash":result["payment_hash"],
             "walletId":wallet.id,"amount":int(decode(invoice.payment_request).amount_msat),"extra":invoice_data.extra,
-            "payment":{"extension_context":binding}}
+            "payment":{"extension_context":binding.model_dump(mode="json")}}
         value(await call("handle-invoice-paid",event,public=True))
         value(await call("handle-invoice-paid",event,public=True))
         assert value(await call("list-records"))["total"] == 1
