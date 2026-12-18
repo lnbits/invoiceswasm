@@ -3,7 +3,7 @@
   "name": "Invoices WASM",
   "short_description": "WASM clone of the Invoices Python extension.",
   "version": "0.1.0",
-  "min_lnbits_version": "1.7.1",
+  "min_lnbits_version": "1.8.0-rc1",
   "extension_type": "wasm",
   "wasm": {
     "module": "wasm/module.wasm",
@@ -20,7 +20,8 @@
       },
       {
         "name": "list-sources",
-        "visibility": "authenticated"
+        "visibility": "authenticated",
+        "sync": true
       },
       {
         "name": "create-source",
@@ -28,23 +29,28 @@
       },
       {
         "name": "update-source",
-        "visibility": "authenticated"
+        "visibility": "authenticated",
+        "sync": true
       },
       {
         "name": "delete-source",
-        "visibility": "authenticated"
+        "visibility": "authenticated",
+        "sync": true
       },
       {
         "name": "get-public",
-        "visibility": "public"
+        "visibility": "public",
+        "sync": true
       },
       {
         "name": "create-payment",
-        "visibility": "public"
+        "visibility": "public",
+        "sync": true
       },
       {
         "name": "payment-status",
-        "visibility": "public"
+        "visibility": "public",
+        "sync": true
       },
       {
         "name": "list-records",
@@ -52,7 +58,8 @@
       },
       {
         "name": "handle-invoice-paid",
-        "visibility": "event"
+        "visibility": "event",
+        "sync": true
       }
     ]
   },
@@ -189,6 +196,10 @@
           "wallet_field": "wallet"
         }
       ]
+    },
+    {
+      "id": "wallet.invoice_status",
+      "description": "Recover paid invoices for stored attempts when a payment event is missed."
     }
   ]
 }

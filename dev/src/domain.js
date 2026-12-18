@@ -1,5 +1,7 @@
 const EXTENSION = 'invoiceswasm';
 const KIND = 'invoices';
+const MAX_PENDING = 16;
+const EXPIRY_SECONDS = 300;
 
 export function createDomain(host) {
   function fail(message) { const e = new Error(message); e.public = true; throw e; }
@@ -14,6 +16,7 @@ export function createDomain(host) {
     return n;
   }
   function money(value) {
+    if (!['number', 'string'].includes(typeof value)) fail('Invalid item price.');
     const s = String(value);
     if (!/^\d+(\.\d{1,2})?$/.test(s)) fail('Amounts must have at most two decimal places.');
     const [whole, fraction = ''] = s.split('.');
@@ -54,23 +57,42 @@ export function createDomain(host) {
     return s;
   }
   function receipts(id) { return all('receipts', id ? {source_id:id} : {}); }
-  function totalPaid(id) {
-    return receipts(id).reduce((sum, r) => integer(sum + r.credit, 'payment total', 0), 0);
-  }
-  function enriched(s) {
-    if (KIND === 'lnticket') return {...s, amountmade:totalPaid(s.id)};
-    if (KIND === 'invoices') {
-      const payments = totalPaid(s.id);
-      return {...s, payments, status:payments >= s.total ? 'paid' : s.status, remaining:Math.max(0, s.total - payments)};
+  // The host serializes every path that reconciles or changes an invoice by
+  // owner. Reservations and receipts are counted once, even after event replay.
+  function balance(s, budget = {checks: MAX_PENDING}) {
+    const history = receipts(s.id);
+    const settled = new Set(history.map(r => r.attempt));
+    const now = host.now();
+    let reserved = 0, pending = 0, incomplete = false, firstExpiry = null;
+    const attempts = all('attempts', {source_id:s.id});
+    for (const attempt of attempts) {
+      if (settled.has(attempt.id) || attempt.closed) continue;
+      if (attempt.payment_hash && budget.checks === 0) {
+        // A management page can span many invoices. Check the rest separately.
+        incomplete = true;
+      } else {
+        if (attempt.payment_hash) budget.checks--;
+        const result = reconcile(attempt, now);
+        if (result.receipt) history.push(result.receipt);
+        if (result.receipt || result.closed) continue;
+      }
+      firstExpiry = Math.min(firstExpiry ?? attempt.expires_at, attempt.expires_at);
+      reserved += attempt.credit;
+      pending++;
     }
-    return s;
+    const payments = history.reduce((sum, r) =>
+      integer(sum + r.credit, 'payment total', 0, Number.MAX_SAFE_INTEGER), 0);
+    const remaining = Math.max(0, s.total - payments);
+    return {
+      payments, remaining, reserved, pending, incomplete,
+      terms_locked:attempts.length > 0 || payments > 0,
+      next_expiry:firstExpiry,
+      awaiting_confirmation:firstExpiry !== null && firstExpiry <= now,
+      available:Math.max(0, remaining - reserved),
+      status:payments >= s.total ? 'paid' : s.status,
+      payment_history:history.map(r => ({time:r.time, amount:r.credit}))
+    };
   }
-  function origin(value) {
-    const s = text(value, 'public base URL', 512);
-    if (!/^https?:\/\/[A-Za-z0-9.-]+(?::\d+)?$/.test(s)) fail('Use a public HTTP(S) origin without a path.');
-    return s;
-  }
-  
   function validateSource(r) {
     const currency = text(r.currency,'currency',8);
     if (!host.currencies().includes(currency)) fail('Unsupported currency.');
@@ -85,57 +107,82 @@ export function createDomain(host) {
   }
   function publicSource(s) {
     const {wallet,deleted,...rest} = s;
-    return {...rest, payment_history:receipts(s.id).map(r => ({time:r.time, amount:r.credit}))};
+    const {terms_locked, ...summary} = balance(s);
+    return {...rest, ...summary};
   }
   function paymentMemo(s) { return `Payment for invoice ${s.id}`; }
   function paymentDetails(s,r) {
     if (s.status !== 'open') fail('This invoice is not open for payment.');
     const credit = integer(r.famount,'payment amount');
     if (credit > s.remaining) fail('Amount exceeds invoice due.');
+    if (credit > s.available) fail('A pending payment covers this amount. Wait for settlement or expiry.');
     const sats = integer(s.currency === 'sats' ? credit : host.fiat(credit / 100,s.currency),'converted amount');
     return {sats,credit,data:{currency:s.currency}};
   }
 
 
-  function begin(s, request, lnurl = false) {
-    const details = paymentDetails(s, request);
+  function begin(s, request) {
+    const current = balance(s);
+    if (current.pending >= MAX_PENDING || current.incomplete)
+      fail('Too many pending payments. Wait for settlement or expiry.');
+    const details = paymentDetails({...s, ...current}, request);
+    const now = host.now();
     const id = host.id();
-    // Persist the wallet, price, and private payload before requesting an invoice.
-    // A payment event may arrive before the invoice call returns.
+    // Persist the source before the external call. If no invoice returns, this
+    // short provisional reservation still protects against an early event.
     const attempt = {id, source_id:s.id, wallet:s.wallet, credit:details.credit, sats:details.sats,
-      amount_msat:integer(details.sats * 1000, 'invoice amount'), time:host.now(), details:details.data,
-      payment_hash:'', payment_request:'', expires_at:0};
+      amount_msat:integer(details.sats * 1000, 'invoice amount', 1, Number.MAX_SAFE_INTEGER),
+      time:now, details:details.data, payment_hash:'', expires_at:now + EXPIRY_SECONDS};
     save('attempts', attempt);
-    const invoice = host.invoice(id, details.sats, paymentMemo(s), details.metadata);
+    const invoice = host.invoice(id, details.sats, paymentMemo(s), EXPIRY_SECONDS);
     if (invoice.amount_msat !== attempt.amount_msat) fail('The returned invoice amount does not match the requested price.');
-    save('attempts', {...attempt, ...invoice});
-    const response = {...invoice, bolt11:invoice.payment_request, attempt:id, sats:details.sats};
-    if (lnurl) return {pr:invoice.payment_request, routes:[], successAction:{tag:'message', message:details.data.word}};
-    return response;
+    if (!/^[a-f0-9]{64}$/.test(invoice.payment_hash) || !Number.isSafeInteger(invoice.expires_at) ||
+        invoice.expires_at <= host.now()) fail('Invalid or expired payment request.');
+    // Use the deadline embedded in the BOLT11. A backend can ignore the requested lifetime.
+    save('attempts', {...attempt, payment_hash:invoice.payment_hash, expires_at:invoice.expires_at});
+    return {...invoice, bolt11:invoice.payment_request, attempt:id, sats:details.sats};
   }
   function recordEvent(event) {
     const extra = event.extra || {};
     if (event.extension !== EXTENSION || event.status !== 'success' || event.pending !== false || !extra.source_id) fail('Invalid settlement event.');
     const attempt = row('attempts', extra.source_id);
     const hash = text(event.paymentHash, 'payment hash', 128);
-    if (!/^[a-f0-9]{64}$/i.test(hash) || Number(event.amount) !== attempt.amount_msat) fail('Settlement does not match the invoice.');
+    if (!/^[a-f0-9]{64}$/.test(hash) || event.amount !== attempt.amount_msat) fail('Settlement does not match the invoice.');
     if (attempt.payment_hash && attempt.payment_hash !== hash) fail('Settlement does not match the invoice.');
     // Core authenticates extension_context, including the original source wallet.
     const binding = event.payment?.extension_context;
-    if (binding && (binding.source_id !== attempt.id || binding.extension_id !== EXTENSION || binding.wallet_id !== event.walletId)) fail('Invalid payment binding.');
-    if (!binding && event.walletId !== attempt.wallet) fail('Settlement wallet does not match.');
-    let receipt;
-    const existing = host.get('receipts', hash);
-    if (existing) receipt = row('receipts', hash);
-    else {
-      receipt = {id:hash, source_id:attempt.source_id, attempt:attempt.id, wallet:attempt.wallet,
-        credit:attempt.credit, sats:attempt.sats, amount_msat:attempt.amount_msat, time:host.now(),
-        paid:true, details:KIND === 'lnticket' ? {...attempt.details, ltext:''} : attempt.details};
-      // A stable hash key makes repeated/concurrent settlement writes converge.
-      save('receipts', receipt);
-    }
-    if (KIND === 'lnticket') deliver(receipt);
+    if (!binding || binding.source_id !== attempt.id || binding.extension_id !== EXTENSION ||
+        !event.walletId || binding.wallet_id !== event.walletId) fail('Invalid payment binding.');
+    if (!attempt.payment_hash) save('attempts', {...attempt, payment_hash:hash});
+    recordReceipt(attempt, hash);
     return {paid:true, payment_hash:hash};
+  }
+  function reconcile(attempt, now) {
+    const hash = attempt.payment_hash;
+    const expired = now >= attempt.expires_at;
+    if (hash) {
+      // Core checks the immutable extension, wallet, owner, hash and source.
+      const status = host.invoiceStatus(hash, attempt.id);
+      if (Number(status.amountMsat) !== attempt.amount_msat) fail('Payment amount mismatch.');
+      if (status.paid && !status.pending && !status.failed)
+        return {receipt:recordReceipt(attempt, hash)};
+      // Expiry alone cannot distinguish a missed settlement from a delayed
+      // core update. Never offer the amount twice while it remains pending.
+      if (!expired || !status.failed || status.pending || status.paid) return {};
+    } else if (!expired) return {};
+    if (!attempt.closed) save('attempts', {...attempt, closed:true});
+    return {closed:true};
+  }
+  function recordReceipt(attempt, hash) {
+    const existing = host.get('receipts', hash);
+    if (existing) {
+      const prior = JSON.parse(existing.data);
+      if (prior.attempt !== attempt.id) fail('Payment already recorded for another attempt.');
+      return prior;
+    }
+    return save('receipts', {id:hash, source_id:attempt.source_id, attempt:attempt.id,
+      wallet:attempt.wallet, credit:attempt.credit, sats:attempt.sats, amount_msat:attempt.amount_msat,
+      time:host.now(), paid:true, details:attempt.details});
   }
   function deliver(receipt) {
     const details = row('attempts', receipt.attempt).details;
@@ -157,7 +204,12 @@ export function createDomain(host) {
     listSources(request = {}) {
       const offset = integer(request.offset ?? 0, 'offset', 0);
       const page = host.page('sources', {deleted:false}, offset, 25);
-      return {data:page.rows.map(r => enriched({...JSON.parse(r.data), id:r.id})), total:page.total};
+      const budget = {checks:MAX_PENDING};
+      return {data:page.rows.map(r => {
+        const s = {...JSON.parse(r.data), id:r.id};
+        const {payment_history, ...summary} = balance(s, budget);
+        return {...s, ...summary};
+      }), total:page.total};
     },
     createSource(request) {
       const s = validateSource(request);
@@ -166,7 +218,15 @@ export function createDomain(host) {
     updateSource(request) {
       const previous = source(request.id);
       const next = validateSource(request);
-      return save('sources', {...previous, ...next, wallet:ownedWallet(request.wallet), id:previous.id});
+      const wallet = ownedWallet(request.wallet);
+      const current = balance(previous);
+      if (current.incomplete) fail('Please reconcile outstanding payments before editing.');
+      if (current.terms_locked &&
+          (wallet !== previous.wallet || next.currency !== previous.currency))
+        fail('Cannot change wallet or currency after a payment attempt.');
+      if (next.total < current.payments + current.reserved && next.total !== previous.total)
+        fail('Invoice total cannot be less than paid and pending amounts.');
+      return save('sources', {...previous, ...next, wallet, id:previous.id});
     },
     deleteSource(request) {
       const s = source(request.id);
@@ -174,12 +234,17 @@ export function createDomain(host) {
       save('sources', {...s, deleted:true});
       return {status:true};
     },
-    getPublic(request) { return publicSource(enriched(source(request.id))); },
-    createPayment(request) { return begin(enriched(source(request.id)), request); },
+    getPublic(request) { return publicSource(source(request.id)); },
+    createPayment(request) { return begin(source(request.id), request); },
     paymentStatus(request) {
       const attempt = row('attempts', request.attempt);
-      const found = all('receipts', {source_id:attempt.source_id}).find(r => r.attempt === attempt.id);
-      return {paid:!!found, ...(KIND === 'eightball' && found ? {word:found.details.word} : {})};
+      const now = host.now();
+      if (attempt.payment_hash) {
+        const existing = host.get('receipts', attempt.payment_hash);
+        if (existing && JSON.parse(existing.data).attempt === attempt.id) return {paid:true};
+      }
+      const result = reconcile(attempt, now);
+      return {paid:!!result.receipt, expired:now >= attempt.expires_at, closed:!!result.closed};
     },
     listRecords(request = {}) {
       const offset = integer(request.offset ?? 0, 'offset', 0);

@@ -24,9 +24,9 @@ body {
   border-radius: 4px;
   line-height: 0;
 }
-.qr svg {
+.qr canvas {
   max-width: 100%;
-  height: auto;
+  height: auto !important;
 }
 .line-item {
   display: grid;
@@ -50,6 +50,7 @@ body {
   overflow-wrap: anywhere;
 }
 .invoice-heading {
+  overflow-wrap: anywhere;
   text-align: right;
 }
 #invoicePage .q-table th {
@@ -65,8 +66,11 @@ body {
     text-align: left;
   }
   .line-item {
-    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) auto;
     padding: 8px;
+  }
+  .line-item > :first-child {
+    grid-column: 1 / -1;
   }
   .clone-dialog {
     padding: 24px 16px;
@@ -89,7 +93,7 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 /* Preserve the original invoice's spacing between its header and detail cards. */
-#invoicePage > .row {
+#invoicePage > .row.q-col-gutter-md {
   margin-top: 0;
 }
 .detail-value > .q-badge {
