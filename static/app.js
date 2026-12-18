@@ -74,6 +74,7 @@
     ticket: null,
     deleting: null,
     payment: null,
+    pendingPayment: null,
     paymentStatus: '',
     payAmount: null,
     contact: {name: '', email: '', ltext: ''},
@@ -179,7 +180,8 @@
         value,
         size: 260,
         level: 'M',
-        renderAs: 'svg'
+        renderAs: 'canvas',
+        margin: 4
       })
     ])
   function input(label, target, key, props = {}) {
@@ -200,6 +202,7 @@
       dense: true,
       label,
       options,
+      disable: !!target.terms_locked && ['wallet', 'currency'].includes(key),
       emitValue: true,
       mapOptions: true,
       modelValue: target[key],
@@ -233,6 +236,16 @@
       'wallet',
       state.wallets.map(w => ({label: w.name, value: w.id}))
     )
+  async function completeBalances(rows) {
+    // Core limits wallet lookups per invocation. Finish any deferred invoices
+    // individually so neither the table nor its CSV exports stale paid totals.
+    for (const invoice of rows) {
+      if (invoice.incomplete) {
+        const updated = await api('/public/' + encodeURIComponent(invoice.id))
+        Object.assign(invoice, updated)
+      }
+    }
+  }
   async function loadList(records = false, pagination) {
     const key = records ? 'recordPage' : 'sourcePage'
     const next = pagination || state[key]
@@ -247,10 +260,9 @@
         `${records ? '/records' : sourcePath}?offset=${offset}`
       )
     }
-    state[records ? 'records' : 'sources'] = result.data.slice(
-      0,
-      next.rowsPerPage
-    )
+    const rows = result.data.slice(0, next.rowsPerPage)
+    await completeBalances(rows)
+    state[records ? 'records' : 'sources'] = rows
     state[key] = {...next, rowsNumber: result.total}
   }
   async function refresh() {
@@ -264,6 +276,7 @@
       const page = await api(
         `${records ? '/records' : sourcePath}?offset=${offset}`
       )
+      await completeBalances(page.data)
       rows.push(...page.data)
       if (offset + 25 >= page.total)
         return client.request('ui.download_csv', {
@@ -369,6 +382,9 @@
       fields = [
         walletSelect(d),
         select('Currency *', d, 'currency', state.currencies),
+        ...(d.terms_locked
+          ? [h('p', {class: 'text-caption'}, 'Wallet and currency are locked after a payment attempt.')]
+          : []),
         select('Status *', d, 'status', ['draft', 'open', 'paid', 'canceled']),
         ...[
           ['Company Name', 'company_name', 'LNbits Labs'],
@@ -581,6 +597,7 @@
           row(
             [
               h('div', {class: 'col'}, [heading(name)]),
+              icon('refresh', 'Refresh payments', refresh, {flat: true}),
               flat('Export to CSV', () => exportCsv(records))
             ],
             'no-wrap q-mb-md'
@@ -670,6 +687,12 @@
     await Q.copyToClipboard(value)
     await client.notify('Copied to clipboard.', 'positive')
   }
+  async function refreshInvoice() {
+    state.public = await api(
+      '/public/' + encodeURIComponent(state.context.routeParams.id)
+    )
+    if (!state.public.pending) state.pendingPayment = null
+  }
   async function startPayment(data) {
     const invoice = await api(
       `/public/${state.public.id}/payments`,
@@ -677,6 +700,16 @@
       data
     )
     state.payAmount = null
+    state.pendingPayment = invoice
+    state.public.reserved += data.famount
+    state.public.available -= data.famount
+    state.public.next_expiry = Math.min(
+      state.public.next_expiry ?? invoice.expires_at,
+      invoice.expires_at
+    )
+    showPayment(invoice)
+  }
+  function showPayment(invoice) {
     state.payment = invoice
     state.paymentStatus = 'Waiting for payment…'
     clearTimeout(timer)
@@ -685,34 +718,39 @@
         const result = await api(
           `/payments/${encodeURIComponent(invoice.attempt)}`
         )
-        if (
-          state.payment !== invoice &&
-          state.payment?.attempt !== invoice.attempt
-        )
-          return
-        if (result.paid) {
-          state.paymentStatus =
-            kind === 'eightball' ? result.word : 'Payment received. Thank you!'
-          if (kind === 'invoices')
-            state.public = await api(
-              `/public/${encodeURIComponent(state.context.routeParams.id)}`
-            )
-          if (kind === 'lnticket')
-            state.contact = {name: '', email: '', ltext: ''}
-          return
-        }
-        if (invoice.expires_at && Date.now() / 1000 > invoice.expires_at) {
-          state.paymentStatus = 'Invoice expired. Please request a new payment.'
+        if (state.payment?.attempt !== invoice.attempt) return
+        if (result.paid || result.expired) {
+          closePayment()
+          state.pendingPayment = null
+          await refreshInvoice().catch(() => {
+            state.error = 'Could not refresh the invoice. Reload to see the latest balance.'
+          })
+          await client.notify(
+            result.paid
+              ? 'Payment received. Thank you!'
+              : result.closed
+                ? 'Invoice expired. Please request a new payment.'
+                : 'Invoice expired. Waiting for LNbits to confirm the final status.',
+            result.paid ? 'positive' : 'warning'
+          )
           return
         }
         timer = setTimeout(poll, 2500)
       } catch (error) {
-        if (!state.payment) return
+        if (state.payment?.attempt !== invoice.attempt) return
         state.paymentStatus = error.message
         timer = setTimeout(poll, 5000)
       }
     }
     timer = setTimeout(poll, 1000)
+  }
+  async function resumePayment() {
+    const invoice = state.pendingPayment
+    const status = await api('/payments/' + encodeURIComponent(invoice.attempt))
+    if (status.paid || status.expired) {
+      state.pendingPayment = null
+      await refreshInvoice()
+    } else showPayment(invoice)
   }
   function closePayment() {
     clearTimeout(timer)
@@ -820,31 +858,72 @@
     )
   }
   function printInvoice(s) {
-    return client.request('ui.print_document', {
-      title: `Invoice ${s.id}`,
-      lines: [
-        `Created: ${date(s.time)}`,
-        s.company_name,
-        `${s.first_name} ${s.last_name}`,
-        s.email,
-        s.phone,
-        s.address,
-        `Status: ${s.status}`,
-        `Total: ${money(s.total, s.currency)}`,
-        `Paid: ${money(s.payments, s.currency)}`,
-        `Due: ${money(s.remaining, s.currency)}`
-      ],
-      columns: ['Item', 'Quantity', 'Unit price', 'Total'],
-      rows: s.items.map(i => [
-        i.description,
-        String(i.quantity),
-        amount(i.amount, s.currency),
-        amount(i.amount * i.quantity, s.currency)
-      ])
-    })
+    // All dynamic fields appear in text nodes only.
+    const text = value =>
+      String(value ?? '')
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+    const lines = entries => entries
+      .filter(Boolean)
+      .map(line => `<p style="white-space:pre-wrap;margin:6px 0">${text(line)}</p>`)
+      .join('')
+    const summary = lines([
+      `Created: ${date(s.time)}`,
+      `Status: ${s.status}`,
+      `Total: ${money(s.total, s.currency)}`,
+      `Paid: ${money(s.payments, s.currency)}`,
+      `Due: ${money(s.remaining, s.currency)}`,
+      s.reserved ? `Pending: ${money(s.reserved, s.currency)}` : ''
+    ])
+    const customer = lines([
+      s.company_name,
+      `${s.first_name} ${s.last_name}`.trim(),
+      s.address,
+      s.email,
+      s.phone
+    ])
+    const rows = s.items.map(
+      item => `<tr style="break-inside:avoid">
+      <td>${text(item.description)}</td>
+      <td>${text(item.quantity)}</td>
+      <td>${text(amount(item.amount, s.currency))}</td>
+      <td>${text(amount(item.amount * item.quantity, s.currency))}</td>
+    </tr>`
+    )
+    const history = (s.payment_history || []).map(p =>
+      `<tr><td>${text(date(p.time))}</td><td>${text(money(p.amount, s.currency))}</td></tr>`
+    )
+    const png = document.querySelector('#print-link canvas')?.toDataURL('image/png')
+    const html = `<div style="font-family:sans-serif;overflow-wrap:anywhere">
+      <h1 style="font-size:20px">Invoice ${text(s.id)}</h1>
+      <table style="width:100%;text-align:left;border-collapse:collapse">
+        <tbody><tr>
+          <td style="width:50%;vertical-align:top"><b>Invoice</b>${summary}</td>
+          <td style="width:50%;vertical-align:top"><b>Bill To</b>${customer}</td>
+        </tr></tbody>
+      </table>
+      <h2 style="font-size:16px;border-bottom:1px solid #999">Items</h2>
+      <table style="width:100%;text-align:left">
+        <thead><tr><th>Item</th><th>Quantity</th><th>Unit price</th><th>Total</th></tr></thead>
+        <tbody>${rows.join('')}</tbody>
+      </table>
+      <h2 style="font-size:16px;border-bottom:1px solid #999">Payments</h2>
+      <table style="width:100%;text-align:left">
+        <thead><tr><th>Date</th><th>Amount</th></tr></thead>
+        <tbody>${history.join('')}</tbody>
+      </table>
+      <div style="break-inside:avoid;text-align:center">
+        <p>Scan to View &amp; Pay Online!</p>
+        ${png ? `<img alt="Invoice QR" width="150" height="150" src="${png}">` : ''}
+        <p>${text(shareUrl(s))}</p>
+      </div>
+    </div>`
+    return client.request('ui.print_document', {html})
   }
   function invoicePublic(s) {
     return h('div', {id: 'invoicePage', class: 'q-gutter-y-md'}, [
+      h('div', {id: 'print-link', hidden: true}, [qr(shareUrl(s))]),
       card([
         section([
           row(
@@ -860,9 +939,10 @@
                     },
                     {flat: true}
                   ),
-                  icon('print', 'Print invoice', () => printInvoice(s), {
+                  icon('print', 'Print or save invoice as PDF', () => printInvoice(s), {
                     flat: true
-                  })
+                  }),
+                  icon('refresh', 'Refresh payments', refreshInvoice, {flat: true})
                 ])
               ]),
               h('div', {class: 'col-12 col-sm-6 invoice-heading'}, [
@@ -885,6 +965,21 @@
                   ['Created At', date(s.time)],
                   ['Status', h(Q.QBadge, {}, () => s.status)],
                   ['Total', money(s.total, s.currency)],
+                  ...(s.reserved > 0
+                    ? [
+                        ['Pending', row([
+                          money(s.reserved, s.currency),
+                          ...(state.pendingPayment
+                            ? [flat('Show QR', resumePayment)]
+                            : [])
+                        ])],
+                        [s.awaiting_confirmation ? 'Expired' : 'Next expiry',
+                          s.awaiting_confirmation
+                            ? 'Waiting for LNbits to confirm the final status.'
+                            : date(s.next_expiry)],
+                        ['Available to pay', money(s.available, s.currency)]
+                      ]
+                    : []),
                   [
                     'Paid',
                     row([
@@ -893,11 +988,11 @@
                         {class: 'q-mr-md'},
                         money(s.payments, s.currency)
                       ),
-                      ...(s.status === 'open' && s.remaining > 0
+                      ...(s.status === 'open' && s.available > 0
                         ? [
                             btn('Pay Invoice', () => {
                               state.payAmount = {
-                                value: amount(s.remaining, s.currency)
+                                value: amount(s.available, s.currency)
                               }
                             })
                           ]
@@ -939,13 +1034,13 @@
             pagination: {rowsPerPage: 0},
             columns: [
               column('Item', 'description'),
-              column('Amount', 'amount', v => amount(v, s.currency)),
-              column('Qty', 'quantity'),
+              column('Quantity', 'quantity'),
+              column('Unit Price', 'amount', v => amount(v, s.currency)),
               {
                 name: 'total',
-                label: 'Total',
+                label: 'Total Price',
                 field: i => amount(i.amount * i.quantity, s.currency),
-                align: 'left'
+                align: 'right'
               }
             ]
           })
@@ -1114,6 +1209,7 @@
                       if (
                         !Number.isSafeInteger(famount) ||
                         famount <= 0 ||
+                        famount > state.public.available ||
                         Math.abs(Number(pay.value) * factor - famount) >
                           0.000001
                       )
@@ -1125,6 +1221,7 @@
                   input('Payment Amount', pay, 'value', {
                     type: 'number',
                     min: state.public.currency === 'sats' ? 1 : 0.01,
+                    max: amount(state.public.available, state.public.currency),
                     step: state.public.currency === 'sats' ? 1 : 0.01,
                     suffix: state.public.currency
                   }),

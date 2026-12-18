@@ -1,0 +1,61 @@
+name: CI
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: invoiceswasm
+    env:
+      LNBITS_CORE_PATH: ${{ github.workspace }}/.ci/core
+      LNBITS_BACKEND_WALLET_CLASS: FakeWallet
+      LNBITS_DATABASE_URL: ''
+      LNBITS_DATA_FOLDER: ${{ github.workspace }}/.ci/data
+      RAYON_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: invoiceswasm
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: lnbits/lnbits
+          ref: 8cb59c1d92a57280687e5729b7a15babe443eef2
+          path: .ci/core
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Run unit tests and check the UI, WIT and permissions
+        run: make check
+      - name: Verify the committed package checksum
+        run: cd dist && sha256sum --check *.zip.sha256
+      - name: Rebuild the component and check the committed guest bundle
+        run: |
+          make build JCO="npx --yes @bytecodealliance/jco@1.37.0"
+          git diff --exit-code -- dev/dist/index.js
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: '3.12'
+          working-directory: .ci/core
+      - name: Install locked LNbits dependencies
+        working-directory: .ci/core
+        run: uv sync --locked
+      - name: Test the compiled component and validate the rebuilt package
+        env:
+          PYTHONPATH: ${{ env.LNBITS_CORE_PATH }}
+          PYTHON: ${{ env.LNBITS_CORE_PATH }}/.venv/bin/python
+        run: |
+          make runtime-check
+          make package
+          cd dist && sha256sum --check *.zip.sha256
